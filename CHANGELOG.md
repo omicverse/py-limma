@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.2
+
+Three deviations from limma that only appear with missing values (checked against limma 3.62.1 `lmFit -> contrasts.fit
+-> eBayes`, max |difference| <= 3e-11 in coefficients, stdev.unscaled, sigma, df, d0, s2.prior, s2.post, t, p, B;
+`tests/test_r_parity_missing.py`). The limma 3.68.5 source of every function involved is identical to 3.62.1 except for
+an optional `span` argument added in 3.66.
+
+- **Unequal residual df.** `eBayes` / the new `squeeze_var` take `legacy=None` and choose the estimator as limma >= 3.62
+  does: the original `fitFDist` if all positive df are equal, otherwise `fitFDistUnequalDF1` (ported with its
+  `robust=TRUE` / `df2.shrunk` path, the `trend`/covariate path via `weightedLowess`, and R's `optimize`). Before, the
+  legacy estimator was always used, so with NaNs `d0` differed (5.54 vs 5.23 on the test data). `legacy=True` still gives
+  the old estimator. New `span=` (limma 3.66) sets the lowess span of the unequal-df trend. `robust=True` combined with
+  `legacy=True` for unequal df or a covariate now raises `NotImplementedError` instead of silently running non-robust.
+- **Non-estimable coefficients.** `lmFit` follows `lm.series`: per-gene rank detection with `lm.fit`'s pivoting rule
+  (tol 1e-7); a coefficient that is aliased for a gene (e.g. a cell-means group with no observation) is `NaN`, with
+  `NaN` `stdev_unscaled`, `df_residual = n_obs - rank`, and a "Partial NA coefficients" warning. A rank-deficient design
+  gives `NaN` coefficients and an r x r `cov_coefficients` plus `pivot`, as in limma. The fit is vectorised over genes
+  (no per-gene Python loop). `contrasts_fit` is limma's algorithm: `NaN` coefficients propagate to any contrast that uses
+  them (t and p are `NaN`), contrasts of non-estimable coefficients raise, and for correlated coefficients the
+  design-level correlation matrix is combined with each gene's `stdev_unscaled` (limma's approximation) instead of an
+  exact per-gene covariance; `cov_coefficients_by_gene` is no longer computed.
+- **`df_residual = 0`.** Variances of such genes are set to 0 before moderation, so `s2_post = s2_prior` and
+  `df_total = d0`, and t is finite, as in limma (was `NaN`). `eBayes` also raises, like limma, when no gene has residual
+  df or no sigma is finite, and skips `F` for a rank-deficient design.
+- `treat(..., legacy=)`, `squeeze_var` / `squeezeVar` exported; tests import the repository copy of `pylimma`.
+
 ## 0.1.1
 
 Fixes found by benchmarking against limma 3.68.5 on eight TCGA tumour-normal cohorts (`report/`).

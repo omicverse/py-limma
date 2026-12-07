@@ -11,6 +11,8 @@ import patsy
 from scipy import optimize, special, stats
 from statsmodels.nonparametric.smoothers_lowess import lowess
 
+from ._fdist import fit_fdist_unequal_df1
+
 
 @dataclass
 class EList:
@@ -41,6 +43,7 @@ class MArrayLM:
     design: np.ndarray
     cov_coefficients: np.ndarray
     cov_coefficients_by_gene: Optional[np.ndarray] = None
+    pivot: Optional[np.ndarray] = None   # limma `pivot`: estimable coefficient columns first (rank r), then the aliased ones
     weights: Optional[np.ndarray] = None
     fitted_values: Optional[np.ndarray] = None
     coef_names: list[str] = field(default_factory=list)
@@ -184,6 +187,121 @@ def _duplicate_spot_correlation_matrix(narrays: int, ndups: int, correlation: fl
     return v
 
 
+_RANK_TOL = 1e-7     # lm.fit / dqrdc2 limited-pivoting tolerance
+
+
+def _estimable_columns(gram: np.ndarray, tol: float = _RANK_TOL) -> np.ndarray:
+    """Columns kept by LINPACK ``dqrdc2`` (R's ``lm.fit``), from a stack of Gram matrices ``X'WX`` of shape (G, p, p).
+
+    A column is aliased when its residual norm after projecting out the earlier kept columns is below ``tol`` times its
+    own norm; in Gram terms the residual is the Schur complement.
+    """
+    G, p, _ = gram.shape
+    keep = np.zeros((G, p), dtype=bool)
+    eye = np.eye(p)
+    for j in range(p):
+        ajj = gram[:, j, j]
+        if j == 0 or not keep.any():
+            s = ajj
+        else:
+            m = np.where(keep[:, :, None] & keep[:, None, :], gram, eye)
+            b = np.where(keep, gram[:, :, j], 0.0)
+            sol = np.linalg.solve(m, b[..., None])[..., 0]
+            s = ajj - np.einsum("gp,gp->g", b, sol)
+        keep[:, j] = (ajj > 0) & (s >= (tol * tol) * ajj)
+    return keep
+
+
+def _lm_series(y: np.ndarray, x: np.ndarray, w: np.ndarray | None):
+    """limma ``lm.series``: per-gene least squares with missing values / zero weights dropped.
+
+    Coefficients that are not estimable for a gene (aliased given its observed samples) are NaN, as are their
+    ``stdev_unscaled``; ``df_residual`` is ``n_obs - rank``. Genes are fitted in one batch via their (weighted) Gram
+    matrices; those with the same set of estimable columns share one batched solve.
+    """
+    G, n = y.shape
+    p = x.shape[1]
+    obs = np.isfinite(y)
+    if w is not None:
+        obs &= np.isfinite(w) & (w > 0)
+    sw = obs.astype(float) if w is None else np.where(obs, w, 0.0)
+    yz = np.where(obs, y, 0.0)
+    xx = (x[:, :, None] * x[:, None, :]).reshape(n, p * p)
+    gram = (sw @ xx).reshape(G, p, p)
+    xty = (sw * yz) @ x
+    keep = _estimable_columns(gram)
+    rank = keep.sum(axis=1)
+    coefficients = np.full((G, p), np.nan)
+    stdev_unscaled = np.full((G, p), np.nan)
+    patterns, inverse = np.unique(keep, axis=0, return_inverse=True)
+    inverse = np.asarray(inverse).reshape(-1)
+    for k, pat in enumerate(patterns):
+        if not pat.any():
+            continue
+        rows = np.flatnonzero(inverse == k)
+        idx = np.flatnonzero(pat)
+        a = gram[np.ix_(rows, idx, idx)]
+        inv = np.linalg.inv(a)
+        coefficients[np.ix_(rows, idx)] = np.einsum("gij,gj->gi", inv, xty[np.ix_(rows, idx)])
+        stdev_unscaled[np.ix_(rows, idx)] = np.sqrt(np.einsum("gii->gi", inv))
+    fitted = np.where(obs, np.nan_to_num(coefficients) @ x.T, np.nan)
+    resid = np.where(obs, y - fitted, 0.0)
+    rss = np.sum(sw * resid * resid, axis=1)
+    n_obs = obs.sum(axis=1)
+    df_residual = (n_obs - rank).astype(float)
+    sigma = np.full(G, np.nan)
+    pos = df_residual > 0
+    sigma[pos] = np.sqrt(rss[pos] / df_residual[pos])
+    # design-level QR (cov.coefficients and pivot)
+    keep_x = _estimable_columns((x.T @ x)[None])[0]
+    est = np.flatnonzero(keep_x)
+    cov = np.linalg.inv((x.T @ x)[np.ix_(est, est)]) if est.size else np.zeros((0, 0))
+    pivot = np.concatenate([est, np.flatnonzero(~keep_x)])
+    return coefficients, stdev_unscaled, sigma, df_residual, cov, pivot, fitted
+
+
+def _gls_series(y, x, w, cormatrix):
+    """Generalised least squares with a sample correlation matrix (limma ``gls.series``), gene by gene."""
+    n_genes, n_coef = y.shape[0], x.shape[1]
+    coefficients = np.full((n_genes, n_coef), np.nan)
+    stdev_unscaled = np.full((n_genes, n_coef), np.nan)
+    cov_by_gene = np.full((n_genes, n_coef, n_coef), np.nan)
+    fitted_values = np.full_like(y, np.nan, dtype=float)
+    sigma = np.full(n_genes, np.nan)
+    df_residual = np.zeros(n_genes, dtype=float)
+    l_full = np.linalg.cholesky(cormatrix)
+    x_full = np.linalg.solve(l_full, x)
+    xtx_inv = np.linalg.pinv(x_full.T @ x_full)
+    for i in range(n_genes):
+        keep = np.isfinite(y[i])
+        if w is not None:
+            keep &= np.isfinite(w[i]) & (w[i] > 0)
+        if not keep.any():
+            continue
+        xi = x[keep]
+        yi = y[i, keep]
+        v = cormatrix[np.ix_(keep, keep)].copy()
+        if w is not None:
+            wrs = 1.0 / np.sqrt(w[i, keep])
+            v = wrs[:, None] * v * wrs[None, :]
+        l = np.linalg.cholesky(v)
+        x_work = np.linalg.solve(l, xi)
+        y_work = np.linalg.solve(l, yi)
+        rank_i = np.linalg.matrix_rank(x_work)
+        df_i = yi.size - rank_i
+        xtx_inv_i = np.linalg.pinv(x_work.T @ x_work)
+        beta_i = xtx_inv_i @ x_work.T @ y_work
+        coefficients[i] = beta_i
+        fitted_values[i, keep] = xi @ beta_i
+        resid_work = y_work - x_work @ beta_i
+        rss = float(np.sum(resid_work * resid_work))
+        sigma[i] = np.sqrt(rss / df_i) if df_i > 0 else np.nan
+        df_residual[i] = df_i
+        cov_by_gene[i] = xtx_inv_i
+        stdev_unscaled[i] = np.sqrt(np.maximum(np.diag(xtx_inv_i), 0.0))
+    return coefficients, stdev_unscaled, sigma, df_residual, xtx_inv, fitted_values, cov_by_gene
+
+
 def lm_fit(
     M: np.ndarray | pd.DataFrame | EList,
     design: np.ndarray | pd.DataFrame | None = None,
@@ -255,63 +373,20 @@ def lm_fit(
             raise ValueError("correlation is 1 or -1, so the model is degenerate.")
         cormatrix = _block_correlation_matrix(block_arr, float(correlation))
     n_genes, n_coef = y.shape[0], x.shape[1]
-    coefficients = np.full((n_genes, n_coef), np.nan)
-    stdev_unscaled = np.full((n_genes, n_coef), np.nan)
-    cov_by_gene = np.full((n_genes, n_coef, n_coef), np.nan)
-    fitted_values = np.full_like(y, np.nan, dtype=float)
-    sigma = np.full(n_genes, np.nan)
-    df_residual = np.zeros(n_genes, dtype=float)
-
+    pivot = None
     if cormatrix is None:
-        xtx_inv = np.linalg.pinv(x.T @ x)
+        (coefficients, stdev_unscaled, sigma, df_residual, xtx_inv, pivot, fitted_values) = _lm_series(y, x, w)
+        cov_by_gene = None
     else:
-        l_full = np.linalg.cholesky(cormatrix)
-        x_full = np.linalg.solve(l_full, x)
-        xtx_inv = np.linalg.pinv(x_full.T @ x_full)
-    for i in range(n_genes):
-        keep = np.isfinite(y[i])
-        if w is not None:
-            keep &= np.isfinite(w[i]) & (w[i] > 0)
-        if not keep.any():
-            continue
-        xi = x[keep]
-        yi = y[i, keep]
-        if cormatrix is None and w is None:
-            x_work = xi
-            y_work = yi
-            rss_weights = None
-        elif cormatrix is None:
-            sw = np.sqrt(w[i, keep])
-            x_work = xi * sw[:, None]
-            y_work = yi * sw
-            rss_weights = w[i, keep]
-        else:
-            v = cormatrix[np.ix_(keep, keep)].copy()
-            if w is not None:
-                wrs = 1.0 / np.sqrt(w[i, keep])
-                v = wrs[:, None] * v * wrs[None, :]
-            l = np.linalg.cholesky(v)
-            x_work = np.linalg.solve(l, xi)
-            y_work = np.linalg.solve(l, yi)
-            rss_weights = None
-        rank_i = np.linalg.matrix_rank(x_work)
-        df_i = yi.size - rank_i
-        xtx_inv_i = np.linalg.pinv(x_work.T @ x_work)
-        beta_i = xtx_inv_i @ x_work.T @ y_work
-        resid_i = yi - xi @ beta_i
-        coefficients[i] = beta_i
-        fitted_values[i, keep] = xi @ beta_i
-        if cormatrix is not None:
-            resid_work = y_work - x_work @ beta_i
-            rss = float(np.sum(resid_work * resid_work))
-        elif rss_weights is None:
-            rss = float(np.sum(resid_i * resid_i))
-        else:
-            rss = float(np.sum(rss_weights * resid_i * resid_i))
-        sigma[i] = np.sqrt(rss / df_i) if df_i > 0 else np.nan
-        df_residual[i] = df_i
-        cov_by_gene[i] = xtx_inv_i
-        stdev_unscaled[i] = np.sqrt(np.maximum(np.diag(xtx_inv_i), 0.0))
+        coefficients, stdev_unscaled, sigma, df_residual, xtx_inv, fitted_values, cov_by_gene = _gls_series(
+            y, x, w, cormatrix)
+        pivot = np.arange(n_coef)
+
+    if n_coef > 1:
+        nna = np.isnan(coefficients).sum(axis=1)
+        n_partial = int(np.sum((nna > 0) & (nna < n_coef)))
+        if n_partial:
+            warnings.warn(f"Partial NA coefficients for {n_partial} probe(s)", RuntimeWarning, stacklevel=2)
 
     return MArrayLM(
         coefficients=coefficients,
@@ -322,6 +397,7 @@ def lm_fit(
         design=x,
         cov_coefficients=xtx_inv,
         cov_coefficients_by_gene=cov_by_gene,
+        pivot=pivot,
         weights=w,
         fitted_values=fitted_values,
         coef_names=coef_names,
@@ -506,7 +582,13 @@ def duplicate_correlation(
 
 
 def contrasts_fit(fit: MArrayLM, contrasts: np.ndarray | pd.DataFrame) -> MArrayLM:
-    """Apply limma ``contrasts.fit`` for vector or matrix contrasts."""
+    """limma ``contrasts.fit`` (``contrasts=``): coefficients and stdev.unscaled for linear combinations.
+
+    Follows limma 3.62.1 / 3.68.5: coefficients that are not estimable for a gene (NaN in ``fit``) are treated as
+    absent only if their contrast weight is zero; any contrast that involves one gets NaN coefficient and
+    ``stdev_unscaled`` for that gene. For correlated coefficients limma combines the *design-level* correlation matrix
+    with each gene's ``stdev_unscaled``, which is what is done here.
+    """
 
     c = contrasts.to_numpy(dtype=float) if isinstance(contrasts, pd.DataFrame) else np.asarray(contrasts, dtype=float)
     contrast_names = list(contrasts.columns.astype(str)) if isinstance(contrasts, pd.DataFrame) else None
@@ -514,27 +596,61 @@ def contrasts_fit(fit: MArrayLM, contrasts: np.ndarray | pd.DataFrame) -> MArray
         c = c[:, None]
     if c.shape[0] != fit.coefficients.shape[1]:
         raise ValueError("contrast rows must match fitted coefficient columns.")
-
-    fit.coefficients = fit.coefficients @ c
-    if fit.cov_coefficients_by_gene is not None:
-        cov_by_gene = np.einsum("ib,gbc,cj->gij", c.T, fit.cov_coefficients_by_gene, c)
-        fit.cov_coefficients_by_gene = cov_by_gene
-        fit.stdev_unscaled = np.sqrt(
-            np.maximum(np.diagonal(cov_by_gene, axis1=1, axis2=2), 0.0)
-        )
+    if np.isnan(c).any():
+        raise ValueError("NAs not allowed in contrasts")
+    ncoef = c.shape[0]
+    coef = np.asarray(fit.coefficients, dtype=float)
+    su = np.asarray(fit.stdev_unscaled, dtype=float)
+    cov = np.asarray(fit.cov_coefficients, dtype=float)
+    r = cov.shape[0]
+    if r < ncoef:                                       # rank-deficient design: only the estimable columns remain
+        if fit.pivot is None:
+            raise ValueError("cor.coef not full rank but pivot column not found in fit")
+        est = np.asarray(fit.pivot)[:r]
+        rest = np.setdiff1d(np.arange(ncoef), est)
+        if np.any(c[rest] != 0):
+            raise ValueError("trying to take contrast of non-estimable coefficient")
+        c, coef, su = c[est], coef[:, est], su[:, est]
+    sd = np.sqrt(np.diag(cov))
+    cormatrix = cov / np.outer(sd, sd)
+    zero = np.flatnonzero(np.abs(c).sum(axis=1) == 0)
+    if zero.size:
+        keep = np.setdiff1d(np.arange(c.shape[0]), zero)
+        c, coef, su = c[keep], coef[:, keep], su[:, keep]
+        cov = cov[np.ix_(keep, keep)]
+        cormatrix = cormatrix[np.ix_(keep, keep)]
+    na_coef = np.isnan(coef)
+    any_na = bool(na_coef.any())
+    if any_na:
+        coef = np.where(na_coef, 0.0, coef)
+        su = np.where(na_coef, 1e30, su)
+    new_coef = coef @ c
+    if cormatrix.size < 2:
+        orthog = True
     else:
-        cov_by_gene = None
-        su = None
-    cov_c = c.T @ fit.cov_coefficients @ c
-    fit.cov_coefficients = cov_c
-    if cov_by_gene is None:
-        su = np.sqrt(np.maximum(np.diag(cov_c), 0.0))
-        fit.stdev_unscaled = np.broadcast_to(su, fit.coefficients.shape).copy()
+        orthog = bool(np.all(np.abs(cormatrix[np.tril_indices_from(cormatrix, -1)]) < 1e-14))
+    new_cov = c.T @ cov @ c
+    if orthog:
+        new_su = np.sqrt((su ** 2) @ (c ** 2))
+    else:
+        rchol = np.linalg.cholesky(cormatrix).T            # upper triangle, as R's chol()
+        ruc = np.einsum("ab,gbj->gaj", rchol, su[:, :, None] * c[None, :, :])
+        new_su = np.sqrt(np.sum(ruc ** 2, axis=1))
+    if any_na:
+        big = new_su > 1e20
+        new_coef = np.where(big, np.nan, new_coef)
+        new_su = np.where(big, np.nan, new_su)
+    fit.coefficients = new_coef
+    fit.stdev_unscaled = new_su
+    fit.cov_coefficients = new_cov
+    fit.cov_coefficients_by_gene = None
+    fit.pivot = None
     fit.coef_names = contrast_names or [f"contrast_{i}" for i in range(c.shape[1])]
     fit.t = None
     fit.p_value = None
     fit.F = None
     fit.F_p_value = None
+    fit.lods = None
     return fit
 
 
@@ -727,14 +843,9 @@ def _squeeze_var(
     robust: bool = False,
     winsor_tail_p: tuple[float, float] = (0.05, 0.1),
 ) -> tuple[float, np.ndarray | float, np.ndarray, np.ndarray]:
+    """limma's legacy ``fitFDist`` hyperparameter fit (non-robust) followed by ``.squeezeVar``."""
     var = np.asarray(var, dtype=float).copy()
     df = np.asarray(df, dtype=float)
-    if robust:
-        dfp = df[np.isfinite(df) & (df > 0)]
-        if covariate is None and dfp.size and np.nanmin(dfp) == np.nanmax(dfp):
-            return _squeeze_var_robust_equal_df(var, df, winsor_tail_p=winsor_tail_p)
-        # Fall back to the non-robust estimator for currently unsupported
-        # unequal-df/trended robust hyperparameter fits.
     good = np.isfinite(var) & (var > -1e-15) & np.isfinite(df) & (df > 1e-15)
     if not np.any(good):
         raise ValueError("No rows with positive residual variance.")
@@ -787,6 +898,71 @@ def _squeeze_var(
         s2_post = np.broadcast_to(np.asarray(s20), var.shape).astype(float).copy()
     df_total = np.minimum(d0 + df, np.sum(df_good))
     return d0, s20, s2_post, df_total
+
+
+def _squeeze_var_post(var: np.ndarray, df: np.ndarray, var_prior, df_prior) -> np.ndarray:
+    """limma ``.squeezeVar``."""
+    df = np.asarray(df, dtype=float)
+    df_prior = np.asarray(df_prior, dtype=float)
+    var_prior = np.asarray(var_prior, dtype=float)
+    if np.isfinite(df_prior.max()):
+        return (df * var + df_prior * var_prior) / (df + df_prior)
+    post = np.array(np.broadcast_to(var_prior, var.shape), dtype=float)
+    if df_prior.min() > 1e100:
+        return post
+    dfp = np.broadcast_to(df_prior, var.shape)
+    fin = np.isfinite(dfp)
+    post[fin] = (df[fin] * var[fin] + dfp[fin] * post[fin]) / (df[fin] + dfp[fin])
+    return post
+
+
+def squeeze_var(
+    var: np.ndarray,
+    df: np.ndarray,
+    covariate: np.ndarray | None = None,
+    robust: bool = False,
+    winsor_tail_p: tuple[float, float] = (0.05, 0.1),
+    legacy: bool | None = None,
+    span: float | None = None,
+) -> dict:
+    """limma ``squeezeVar``: empirical-Bayes squeezing of sample variances towards a prior.
+
+    ``legacy=None`` follows limma >= 3.62: the original ``fitFDist`` is used when the positive residual df are all
+    equal, and ``fitFDistUnequalDF1`` (which weights each gene by its df, e.g. after missing values) otherwise.
+    ``span`` (limma >= 3.66) is the lowess span of the variance trend; it is only used by the new method.
+    Returns ``dict(df_prior, var_prior, var_post)``.
+    """
+    var = np.array(var, dtype=float)
+    df = np.array(np.broadcast_to(np.asarray(df, dtype=float), var.shape))
+    n = var.size
+    if n == 0:
+        raise ValueError("var is empty")
+    if n < 3:
+        return {"df_prior": 0.0, "var_prior": var, "var_post": var}
+    var[df == 0] = 0.0
+    if legacy is None:
+        dfp = df[df > 0]
+        legacy = bool(dfp.size) and dfp.min() == dfp.max()
+    if span is not None:
+        legacy = False
+    if legacy:
+        dfp = df[np.isfinite(df) & (df > 0)]
+        if robust:
+            if covariate is not None or not (dfp.size and dfp.min() == dfp.max()):
+                raise NotImplementedError(
+                    "robust=True with legacy=True is only implemented for equal residual df and no covariate; "
+                    "use legacy=False (the default when df are unequal) for the general robust fit")
+            df_prior, scale, _, _ = _squeeze_var_robust_equal_df(var, df, winsor_tail_p=winsor_tail_p)
+        else:
+            df_prior, scale, _, _ = _squeeze_var(var, df, covariate=covariate)
+    else:
+        fit = fit_fdist_unequal_df1(var, df, covariate=covariate, span=span, robust=robust)
+        df_prior = fit.get("df2_shrunk", fit["df2"])
+        scale = fit["scale"]
+    if np.isnan(np.asarray(df_prior, dtype=float)).any():
+        raise ValueError("Could not estimate prior df")
+    var_post = _squeeze_var_post(var, df, scale, df_prior)
+    return {"df_prior": df_prior, "var_prior": scale, "var_post": var_post}
 
 
 def _trimmed_mean(x: np.ndarray, proportiontocut: float) -> float:
@@ -949,27 +1125,36 @@ def ebayes(
     trend: bool | np.ndarray = False,
     robust: bool = False,
     winsor_tail_p: tuple[float, float] = (0.05, 0.1),
+    legacy: bool | None = None,
+    span: float | None = None,
 ) -> MArrayLM:
     """limma ``eBayes``: moderated t, F and the B-statistic (log-odds of differential expression).
 
     As in limma, ``stdev_coef_lim`` only bounds the prior variance of the
     coefficients used by the B-statistic; the moderated t uses the raw
     ``stdev_unscaled``.
+
+    ``legacy=None`` (limma >= 3.62) picks the hyperparameter estimator from the residual df: the original
+    ``fitFDist`` when all positive df are equal, ``fitFDistUnequalDF1`` otherwise (e.g. with missing values), see
+    :func:`squeeze_var`. Genes with zero residual df get ``s2_post = s2_prior``.
     """
 
-    s2 = np.asarray(fit.sigma, dtype=float) ** 2
+    sigma = np.asarray(fit.sigma, dtype=float)
     df = np.asarray(fit.df_residual, dtype=float)
-    if isinstance(trend, bool):
+    if df.size and np.nanmax(df) == 0:
+        raise ValueError("No residual degrees of freedom in linear model fits")
+    if not np.isfinite(sigma).any():
+        raise ValueError("No finite residual standard deviations")
+    if isinstance(trend, (bool, np.bool_)):
         covariate = fit.Amean if trend else None
     else:
         covariate = np.asarray(trend, dtype=float)
-    d0, s20, s2_post, df_total = _squeeze_var(
-        s2,
-        df,
-        covariate=covariate,
-        robust=robust,
-        winsor_tail_p=winsor_tail_p,
-    )
+        if covariate.shape != sigma.shape:
+            raise ValueError("If trend is numeric then it should have length equal to the number of genes")
+    sq = squeeze_var(sigma ** 2, df, covariate=covariate, robust=robust, winsor_tail_p=winsor_tail_p,
+                     legacy=legacy, span=span)
+    d0, s20, s2_post = sq["df_prior"], sq["var_prior"], sq["var_post"]
+    df_total = np.minimum(df + d0, np.nansum(df))
 
     su = np.asarray(fit.stdev_unscaled, dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -982,9 +1167,12 @@ def ebayes(
     fit.df_total = df_total
     fit.t = t
     fit.p_value = p
-    f_stat, df1 = _classify_tests_f_stat(t, fit.cov_coefficients)
-    fit.F = f_stat
-    fit.F_p_value = stats.f.sf(f_stat, df1, df_total)
+    if fit.cov_coefficients.shape[0] == fit.coefficients.shape[1]:      # limma: F only for a full-rank design
+        f_stat, df1 = _classify_tests_f_stat(t, fit.cov_coefficients)
+        fit.F = f_stat
+        fit.F_p_value = stats.f.sf(f_stat, df1, df_total)
+    else:
+        fit.F = fit.F_p_value = None
     fit.var_prior, fit.lods = _ebayes_lods(t, su, df_total, d0, s20, proportion, stdev_coef_lim)
     return fit
 
@@ -1049,6 +1237,7 @@ def treat(
     robust: bool = False,
     winsor_tail_p: tuple[float, float] = (0.05, 0.1),
     upshot: bool = False,
+    legacy: bool | None = None,
 ) -> MArrayLM:
     """Run limma ``treat`` moderated tests against a logFC threshold.
 
@@ -1065,6 +1254,7 @@ def treat(
         trend=trend,
         robust=robust,
         winsor_tail_p=winsor_tail_p,
+        legacy=legacy,
     )
     fit.lods = fit.var_prior = None                 # limma's treat reports no B-statistic
     coef = np.asarray(fit.coefficients, dtype=float)

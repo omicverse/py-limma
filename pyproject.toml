@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "python-limma"
-version = "0.1.1"
+version = "0.1.2"
 description = "Pure-Python port of Bioconductor limma — linear models & empirical-Bayes moderated statistics for differential expression (voom, lmFit, eBayes, topTable)."
 readme = "README.md"
 requires-python = ">=3.9"

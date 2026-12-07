@@ -6,7 +6,7 @@ DEqMS and many expression analyses: ``voom -> lmFit -> contrasts.fit
 -> eBayes -> topTable``.
 """
 
-__version__ = "0.1.1"   # keep in sync with pyproject.toml
+__version__ = "0.1.2"   # keep in sync with pyproject.toml
 
 from .fit import (
     DuplicateCorrelation,
@@ -20,6 +20,7 @@ from .fit import (
     ebayes,
     lm_fit,
     remove_batch_effect,
+    squeeze_var,
     treat,
     top_table,
     voom,
@@ -33,6 +34,7 @@ duplicateCorrelation = duplicate_correlation
 removeBatchEffect = remove_batch_effect
 treat = treat
 decideTests = decide_tests
+squeezeVar = squeeze_var
 
 __all__ = [
     "MArrayLM",
@@ -55,4 +57,6 @@ __all__ = [
     "treat",
     "top_table",
     "topTable",
+    "squeeze_var",
+    "squeezeVar",
 ]
